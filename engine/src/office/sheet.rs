@@ -375,6 +375,20 @@ impl Sheet {
             }))
             .filter(|&at| !self.input(at).is_empty())
     }
+    pub fn date_format(&self, at: Coord) -> bool {
+        matches!(
+            self.style(at).num,
+            NumberFormat::Date | NumberFormat::DateTime { .. }
+        )
+    }
+    pub fn copy_date_format(&mut self, from: Coord, to: Coord) -> bool {
+        let mut fmt = self.style(to);
+        if !self.date_format(from) || fmt.num != NumberFormat::General {
+            return false;
+        }
+        fmt.num = self.style(from).num;
+        self.set_style(to, fmt)
+    }
     pub fn format(&self, at: Coord, n: f64, fallback: &str) -> String {
         self.style(at)
             .num
@@ -1212,6 +1226,23 @@ fn parse_styles(xml: &str, pkg: &Package) -> Result<(Vec<Format>, f32)> {
     }
     Ok((list, digit))
 }
+#[test]
+fn smart_fill_date_roundtrip() -> Result<()> {
+    let mut book = Book::read_bytes(
+        include_bytes!("../../assets/blank.xlsx").to_vec(),
+        &LoadProgress::default(),
+    )?;
+    let sh = &mut book.sheets[0];
+    let mut fmt = sh.style((0, 0));
+    fmt.num = NumberFormat::Date;
+    assert!(sh.set_style((0, 0), fmt));
+    assert!(sh.set((0, 0), "45350".into()));
+    assert!(sh.set((1, 0), "45351".into()));
+    assert!(sh.copy_date_format((0, 0), (1, 0)));
+    let saved = Book::read_bytes(book.bytes()?, &LoadProgress::default())?;
+    assert_eq!(saved.sheets[0].format((1, 0), 45351., ""), "2024-02-29");
+    Ok(())
+}
 fn extend_styles(xml: &str, original: &[Format], formats: &[(usize, Format)]) -> Result<String> {
     let doc = Document::parse(xml)?;
     let root = doc.root_element();
@@ -1232,6 +1263,19 @@ fn extend_styles(xml: &str, original: &[Format], formats: &[(usize, Format)]) ->
         // Only override edited attributes. In particular, a border edit must
         // not flatten a themed font, a pattern fill, wrapText or protection.
         let mut fields = Vec::new();
+        let date_id = match fmt.num {
+            NumberFormat::Date => Some(14),
+            NumberFormat::DateTime { .. } => Some(22),
+            _ => None,
+        };
+        if old.num != fmt.num
+            && let Some(id) = date_id
+        {
+            fields.extend([
+                ("numFmtId", id.to_string()),
+                ("applyNumberFormat", "1".into()),
+            ]);
+        }
         if (old.bold, old.color, old.size) != (fmt.bold, fmt.color, fmt.size) {
             fields.extend([
                 ("fontId", font_count.to_string()),

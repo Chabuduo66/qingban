@@ -2312,6 +2312,9 @@ fn colored_selections_accept_addresses_and_keep_the_remaining_colors_stable() {
     assert_eq!(grid.areas(), all);
 }
 
+mod assistant;
+mod smart_fill;
+
 #[test]
 fn fast_drag_delivered_in_one_native_frame_selects_all_cells() {
     use crate::app::input::batches;

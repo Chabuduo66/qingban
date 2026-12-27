@@ -827,7 +827,7 @@ fn resolve_header(v: &View, sh: &Sheet) -> Option<usize> {
         .filter(|&row| row <= sh.view_extent().0)
 }
 
-fn current_header(v: &View, sh: &Sheet) -> Option<usize> {
+pub(super) fn current_header(v: &View, sh: &Sheet) -> Option<usize> {
     if v.grid.filter.enabled || v.grid.projected() || v.grid.filter.busy() {
         v.grid.filter.query.header
     } else {
