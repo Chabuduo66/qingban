@@ -34,6 +34,212 @@ fn preview(h: &mut Harness) -> Vec<String> {
 }
 
 #[test]
+fn assistant_large_decimal_preview_and_copied_metrics() {
+    let mut h = sheet();
+    h.text("=SUM(7825142,89.7)");
+    assert!(preview(&mut h).iter().any(|s| s == "结果  7825231.7"));
+    h.click_label("✓");
+    assert_eq!(h.sheet().input((0, 0)), "=SUM(7825142,89.7)");
+    h.app.tabs[0].view.grid.select_addresses("A1:A2").unwrap();
+    h.idle();
+    for id in ["status.sum", "status.avg"] {
+        h.activate(id);
+        assert_eq!(h.copied.as_deref(), Some("7825231.7"));
+    }
+}
+
+#[test]
+fn copy_uses_painted_result_instead_of_evaluating_formula_again() {
+    let mut h = sheet();
+    h.frame(vec![Event::Paste("=SUM(B1:B62823)\t12".into())]);
+    h.wait_for(|t| t.view.grid.has_computed((0, 0)));
+    // Distinguish a cache hit from a second evaluation, without timing assertions.
+    h.app.tabs[0].view.grid.seed_result((0, 0), 123.45);
+    h.frame(vec![Event::Copy]);
+    assert_eq!(h.copied.as_deref(), Some("123.45"));
+}
+
+#[test]
+fn copy_pending_sum_waits_for_result_and_cancels_on_edit() {
+    for edit in [false, true] {
+        let mut h = sheet();
+        h.frame(vec![Event::Paste("=SUM(B1:B62823)\t12".into())]);
+        h.frame(vec![Event::Copy]);
+        assert!(h.copied.is_none());
+        if edit {
+            h.app.tabs[0].view.grid.select((1, 1));
+            h.text("5");
+        }
+        h.wait_for(|t| t.view.grid.has_computed((0, 0)));
+        h.idle();
+        assert_eq!(h.copied.as_deref(), (!edit).then_some("12"));
+    }
+}
+
+#[test]
+fn copy_pending_range_in_background_preserves_tsv() {
+    let mut h = sheet();
+    h.frame(vec![Event::Paste("=SUM(B1:B62823)\t12".into())]);
+    h.key(Key::ArrowRight, Modifiers::SHIFT);
+    h.frame(vec![Event::Copy]);
+    let start = std::time::Instant::now();
+    while h.copied.is_none() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        h.idle();
+    }
+    assert_eq!(h.copied.as_deref(), Some("12\t12"));
+}
+
+#[test]
+fn unrelated_edit_keeps_fragmented_and_conditional_sums() {
+    let mut h = sheet();
+    let parts = (0..90)
+        .map(|i| format!("B{}:B{}", i * 70 + 1, i * 70 + 60))
+        .collect::<Vec<_>>()
+        .join(",");
+    h.frame(vec![Event::Paste(format!(
+        "=SUM({parts})\t12\t=SUMIF(B:B,12,D:D)\t5"
+    ))]);
+    h.app.tabs[0].view.grid.select((6400, 5));
+    h.frame(vec![Event::Paste("1".into())]);
+    h.app.tabs[0].view.grid.select((0, 0));
+    h.wait_for(|t| t.view.grid.has_computed((0, 0)) && t.view.grid.has_computed((0, 2)));
+    h.app.tabs[0].view.grid.select((1, 5));
+    h.text("7");
+    assert!(h.tab().view.grid.has_computed((0, 0)));
+    assert!(h.tab().view.grid.has_computed((0, 2)));
+    h.key(Key::Enter, Modifiers::default());
+    h.app.tabs[0].view.grid.select((0, 3));
+    h.text("9");
+    assert!(h.tab().view.grid.has_computed((0, 0)));
+    assert!(!h.tab().view.grid.has_computed((0, 2)));
+    h.wait_for(|t| t.view.grid.has_computed((0, 2)));
+}
+
+#[test]
+fn shift_command_down_selects_before_totals_and_refreshes_after_edits() {
+    let mut h = sheet();
+    let Body::Sheet(book) = &mut h.app.tabs[0].body else {
+        unreachable!()
+    };
+    book.sheets[0].set((0, 0), "12".into());
+    book.sheets[0].set((9999, 0), "9".into());
+    h.app.tabs[0].view.grid.select((0, 0));
+    let extend = Modifiers::COMMAND | Modifiers::SHIFT;
+    h.frame(vec![Event::Key {
+        key: Key::ArrowDown,
+        pressed: true,
+        modifiers: extend,
+    }]);
+    assert_eq!(h.tab().view.grid.region(), ((0, 0), (9999, 0)));
+    let total = |t: &Tab| {
+        t.view
+            .grid
+            .metrics
+            .iter()
+            .find(|m| m.key == "sum")
+            .map(|m| m.value.clone())
+    };
+    assert_eq!(
+        total(h.tab()),
+        None,
+        "must not scan all 10000 cells on key down"
+    );
+    h.frame(vec![Event::Key {
+        key: Key::ArrowDown,
+        pressed: false,
+        modifiers: extend,
+    }]);
+    for _ in 0..150 {
+        if total(h.tab()).is_some() {
+            break;
+        }
+        h.frame(vec![]);
+    }
+    assert_eq!(total(h.tab()).as_deref(), Some("21"));
+    h.app.tabs[0].view.grid.select((9999, 0));
+    h.frame(vec![Event::Paste("10".into())]);
+    h.key(Key::ArrowUp, extend);
+    h.wait_for(|t| total(t).is_some());
+    assert_eq!(total(h.tab()).as_deref(), Some("22"));
+    h.app.tabs[0].view.grid.select((62822, 0));
+    h.frame(vec![Event::Paste("5".into())]);
+    h.app.tabs[0].view.grid.select((0, 0));
+    h.key(Key::ArrowDown, extend);
+    assert_eq!(h.tab().view.grid.region(), ((0, 0), (62822, 0)));
+    assert_eq!(h.tab().view.grid.metrics[0].value, "62823");
+}
+
+#[test]
+fn undo_redo_restores_large_sum_without_waiting_for_a_worker() {
+    let mut h = sheet();
+    h.frame(vec![Event::Paste("=SUM(B1:B62823)\t12\t=A1+1".into())]);
+    h.wait_for(|t| t.view.grid.has_computed((0, 2)));
+    let check = |h: &mut Harness, expected: &str| {
+        assert!(h.tab().view.grid.has_computed((0, 0)));
+        assert!(h.tab().view.grid.has_computed((0, 2)));
+        h.app.tabs[0].view.grid.select((0, 2));
+        h.copied = None;
+        h.frame(vec![Event::Copy]);
+        assert_eq!(h.copied.as_deref(), Some(expected));
+    };
+    let undo = Modifiers::COMMAND;
+    let redo = Modifiers::COMMAND | Modifiers::SHIFT;
+    let history = |h: &mut Harness, modifiers| {
+        let requests = h.tab().view.grid.recalc_requests;
+        h.key(Key::Z, modifiers);
+        assert_eq!(
+            h.tab().view.grid.recalc_requests,
+            requests,
+            "history triggered a fresh scan"
+        );
+    };
+    h.app.tabs[0].view.grid.select((1, 3));
+    h.frame(vec![Event::Paste("7".into())]);
+    history(&mut h, undo);
+    assert_eq!(h.sheet().input((1, 3)), "");
+    check(&mut h, "13");
+    history(&mut h, redo);
+    assert_eq!(h.sheet().input((1, 3)), "7");
+    check(&mut h, "13");
+    h.app.tabs[0].view.grid.select((1, 1));
+    h.frame(vec![Event::Paste("8".into())]);
+    h.wait_for(|t| t.view.grid.has_computed((0, 2)));
+    history(&mut h, undo);
+    check(&mut h, "13");
+    history(&mut h, redo);
+    check(&mut h, "21");
+    history(&mut h, undo);
+    h.app.tabs[0].view.grid.select((1, 1));
+    h.frame(vec![Event::Paste("4\n5".into())]);
+    h.wait_for(|t| t.view.grid.has_computed((0, 2)));
+    check(&mut h, "22");
+    history(&mut h, undo);
+    check(&mut h, "13");
+    history(&mut h, redo);
+    check(&mut h, "22");
+}
+
+#[test]
+fn unrelated_edit_keeps_large_sum_and_updates_dependents() {
+    let mut h = sheet();
+    h.frame(vec![Event::Paste("=SUM(B1:B62823)\t12\t=A1+1".into())]);
+    h.wait_for(|t| t.view.grid.has_computed((0, 0)));
+    h.app.tabs[0].view.grid.select((1, 3));
+    h.text("7");
+    assert!(h.tab().view.grid.has_computed((0, 0)));
+    h.key(Key::Enter, Modifiers::default());
+    h.app.tabs[0].view.grid.select((1, 1));
+    h.text("8");
+    assert!(!h.tab().view.grid.has_computed((0, 0)));
+    assert!(!h.tab().view.grid.has_computed((0, 2)));
+    h.key(Key::Enter, Modifiers::default());
+    h.wait_for(|t| t.view.grid.has_computed((0, 0)));
+    h.wait_painted("21");
+}
+
+#[test]
 fn assistant_background_preview_replaced() {
     let mut h = sheet();
     h.text("=SUM(B1:B50000)+7");

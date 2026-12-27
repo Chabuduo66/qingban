@@ -23,9 +23,20 @@ pub(super) fn prepare_drawing(
     prepare::change(v, sheet, change)
 }
 use qingban::office::{
-    formula::{Calc, CalcError, decimal},
+    formula::{Calc, CalcError, decimal, display_decimal},
     sheet::{Book, Border, BorderLines, COLS, Coord, ROWS, Sheet, address, column, parse_address},
 };
+#[derive(Default)]
+struct SelectionTotals {
+    bounds: (Coord, Coord),
+    rows: Option<std::sync::Arc<Vec<usize>>>,
+    next: usize,
+    count: u32,
+    sum: f64,
+    error: f64,
+    pending: bool,
+}
+
 #[derive(Default)]
 pub struct GridState {
     pub(super) at: Coord,
@@ -44,6 +55,7 @@ pub struct GridState {
     focus: bool,
     original: Option<String>,
     old_ext: Option<Coord>,
+    totals: SelectionTotals,
     visible_at: Option<(usize, Coord, Delta)>,
     dragging: bool,
     fill_cancelled: bool,
@@ -54,6 +66,10 @@ pub struct GridState {
     filter: filter::Filter,
     frozen: Option<bool>,
     recalc: recalc::Recalc,
+    formula_history: recalc::History,
+    #[cfg(test)]
+    pub(super) recalc_requests: usize,
+    copy_task: Option<fill::CopyTask>,
     replacing: Option<fill::Replacement>,
 }
 impl GridState {
@@ -92,6 +108,7 @@ impl GridState {
         self.filter.stale && self.projected()
     }
     pub fn pause(&mut self) {
+        self.copy_task = None;
         self.viewport.cancel();
         self.recalc.cancel();
         if let Some(h) = &mut self.highlights {
@@ -99,7 +116,20 @@ impl GridState {
         }
     }
     pub fn invalidate_formulas(&mut self) {
-        self.recalc = Default::default();
+        self.invalidate_after(None);
+    }
+    pub(super) fn has_recalc(&self) -> bool {
+        self.recalc.active()
+    }
+    pub(super) fn invalidate_after(&mut self, edit: Option<Coord>) {
+        self.totals = Default::default();
+        self.old_ext = None;
+        self.copy_task = None;
+        if let Some(at) = edit {
+            self.recalc.edited(at);
+        } else {
+            self.recalc = Default::default();
+        }
         self.replacing = None;
         if let Some(h) = &mut self.highlights {
             h.invalidate();
@@ -360,11 +390,11 @@ fn clipboard(
         v.message("剪切前请先选中一个连续区域");
         return;
     }
-    let parts = areas
-        .iter()
-        .map(|a| v.grid.copy(sh, before, after, a.lo, a.hi))
-        .collect::<Vec<_>>();
-    ui.ctx().copy_text(parts.join("\n\n"));
+    let Some(text) = fill::copy_text(v, sh, before, after, &areas, cut) else {
+        ui.ctx().request_repaint();
+        return;
+    };
+    ui.ctx().copy_text(text);
     if cut {
         let (lo, hi) = v.grid.region();
         prepare::change(v, sh, move |v, sh| {
@@ -390,6 +420,9 @@ fn key_input(ui: &Pane, sh: &mut Sheet, before: &[Sheet], after: &[Sheet], v: &m
     {
         return;
     }
+    if v.grid.viewport.edge == Some((Key::ArrowDown, true)) {
+        return;
+    }
     for (key, right) in [(Key::D, false), (Key::R, true)] {
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, key)) {
             fill(v, sh, right);
@@ -397,12 +430,23 @@ fn key_input(ui: &Pane, sh: &mut Sheet, before: &[Sheet], after: &[Sheet], v: &m
         }
     }
     let shift = ui.input(|i| i.modifiers.shift);
-    if ui.input(|i| i.modifiers.command) {
+    if ui.input(|i| {
+        i.modifiers.command
+            && [
+                Key::ArrowDown,
+                Key::ArrowUp,
+                Key::ArrowLeft,
+                Key::ArrowRight,
+                Key::Home,
+                Key::End,
+            ]
+            .into_iter()
+            .any(|k| i.key_pressed(k))
+    }) {
         let (row, col) = v.grid.at;
-        let (last_row, last_col) = sh.view_extent();
-        let last_row = v.grid.last(last_row);
         if sh.paged()
             && !sh.complete()
+            && !v.grid.projected()
             && let Some(k) = ui.input(|i| {
                 [Key::End, Key::ArrowDown, Key::ArrowRight]
                     .into_iter()
@@ -414,6 +458,8 @@ fn key_input(ui: &Pane, sh: &mut Sheet, before: &[Sheet], after: &[Sheet], v: &m
             ui.ctx().request_repaint();
             return;
         }
+        let extent = sh.view_extent();
+        let (last_row, last_col) = (v.grid.last(extent.0), extent.1);
         let target = ui.input(|i| {
             if i.key_pressed(Key::ArrowDown) {
                 Some((last_row, col))
@@ -433,6 +479,9 @@ fn key_input(ui: &Pane, sh: &mut Sheet, before: &[Sheet], after: &[Sheet], v: &m
         });
         if let Some(at) = target {
             v.grid.extend_to(v.grid.merged(sh, at).0, shift);
+            if sh.complete() {
+                v.grid.old_ext = Some(extent);
+            }
             v.jump = true;
             return;
         }
@@ -916,7 +965,9 @@ pub fn show(ui: &mut Pane, b: &mut Book, v: &mut View, cmd: &mut Command) -> Str
         );
         return "当前筛选结果为空".into();
     }
-    v.grid.recalc.poll(ui.ctx());
+    if v.grid.recalc.poll(ui.ctx()) && v.grid.totals.pending {
+        v.grid.totals = Default::default();
+    }
     let can_shift = filter::can_shift(v, b);
     let (before, rest) = b.sheets.split_at_mut(v.index);
     let (sh, after) = rest.split_first_mut().unwrap();
@@ -985,18 +1036,28 @@ pub fn show(ui: &mut Pane, b: &mut Book, v: &mut View, cmd: &mut Command) -> Str
         }
     }
     key_input(ui, sh, before, after, v);
+    if !v.changed {
+        fill::poll_copy(ui, v, sh, before, after);
+    }
     formula_bar(ui, sh, v, formula);
     let grid = Rect::from_min_max(formula.left_bottom(), pos2(area.right(), tabs.top()));
     ui.painter().rect_filled(grid, 0, WHITE);
     let z = v.zoom;
     let mut u = sub(ui, grid, ("grid", v.index));
     // A backwards selection can extend beyond both the active cell and used range.
-    let areas = v.grid.areas();
+    let mut areas = v.grid.areas();
     let used = if sh.paged() && !sh.complete() {
         sh.view_extent()
     } else {
         *v.grid.old_ext.get_or_insert_with(|| sh.view_extent())
     };
+    // Paint the extension immediately, but do not expose an unverified XLSX
+    // dimension to copy, delete or edit commands while the index is growing.
+    if v.grid.viewport.edge == Some((Key::ArrowDown, true))
+        && let Some(active) = areas.last_mut()
+    {
+        (active.lo, active.hi) = Area::bounds(v.grid.anchor, (used.0, v.grid.at.1));
+    }
     let extent = areas
         .iter()
         .fold(used, |end, a| (end.0.max(a.hi.0), end.1.max(a.hi.1)));
@@ -1120,6 +1181,13 @@ pub fn show(ui: &mut Pane, b: &mut Book, v: &mut View, cmd: &mut Command) -> Str
             let left = xs.partition_point(|x| *x < vp.left()).saturating_sub(1);
             let right = xs.partition_point(|x| *x < vp.right()).min(col_count);
             let visible = (first..last).chain(frozen.then_some(0));
+            sh.prioritize_rows(
+                frozen
+                    .then_some(0)
+                    .into_iter()
+                    .chain(first..last)
+                    .map(|r| real((r, 0)).0),
+            );
             if let Some(rows) = &rows {
                 v.grid
                     .viewport
@@ -1380,6 +1448,7 @@ pub fn show(ui: &mut Pane, b: &mut Book, v: &mut View, cmd: &mut Command) -> Str
                     StrokeKind::Inside,
                 );
                 if active
+                    && v.grid.viewport.edge.is_none()
                     && areas.len() == 1
                     && !v.grid.inline
                     && !v.grid.assistant.editing()
@@ -1636,7 +1705,11 @@ pub fn show(ui: &mut Pane, b: &mut Book, v: &mut View, cmd: &mut Command) -> Str
     );
     let summary = if missing || v.grid.viewport.edge.is_some() {
         let n = sh.indexed_through();
-        let note = format!("按需读取中 · 已索引至第 {n} 行");
+        let note = if v.grid.viewport.edge == Some((Key::ArrowDown, true)) {
+            format!("选区预览 · 正在确认末行，已索引至第 {n} 行 · Esc 取消")
+        } else {
+            format!("按需读取中 · 已索引至第 {n} 行")
+        };
         if missing {
             label(
                 ui.painter(),
@@ -1673,34 +1746,62 @@ pub fn show(ui: &mut Pane, b: &mut Book, v: &mut View, cmd: &mut Command) -> Str
         } else {
             "双击或直接输入以编辑".into()
         }
-    } else if region_size(lo, hi) <= 10000
-        && (!sh.paged() || (lo.0..=hi.0).all(|r| sh.ready(real((r, 0)).0)))
-    {
-        let mut n = 0;
-        let mut sum = 0.;
-        let mut pending = false;
-        for r in lo.0..=hi.0 {
-            for c in lo.1..=hi.1 {
-                if !sh.is_literal(real((r, c))) {
-                    match calc.number(real((r, c))) {
-                        Ok(x) => {
-                            sum += x;
-                            n += 1
-                        }
-                        Err(CalcError::Pending | CalcError::Unsupported | CalcError::Limit) => {
-                            pending = true
-                        }
-                        _ => (),
+    } else if region_size(lo, hi) <= 10000 {
+        let size = region_size(lo, hi);
+        let totals = &mut v.grid.totals;
+        let same_rows = match (&totals.rows, &rows) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if totals.bounds != (lo, hi) || !same_rows || v.changed {
+            *totals = SelectionTotals {
+                bounds: (lo, hi),
+                rows: rows.clone(),
+                ..Default::default()
+            };
+        }
+        let start = Instant::now();
+        let width = hi.1 + 1 - lo.1;
+        let mut cold = false;
+        for i in totals.next..size.min(totals.next + 1024) {
+            let at = real((lo.0 + i / width, lo.1 + i % width));
+            if sh.paged() && !sh.ready(at.0) {
+                cold = true;
+                break;
+            }
+            if !sh.is_literal(at) {
+                match calc.number(at) {
+                    Ok(x) => {
+                        let y = x - totals.error;
+                        let next = totals.sum + y;
+                        totals.error = (next - totals.sum) - y;
+                        totals.sum = next;
+                        totals.count += 1;
                     }
+                    Err(CalcError::Pending | CalcError::Unsupported | CalcError::Limit) => {
+                        totals.pending = true
+                    }
+                    _ => (),
                 }
             }
+            totals.next += 1;
+            if start.elapsed() >= Duration::from_millis(2) {
+                break;
+            }
         }
+        let (n, sum) = (totals.count, totals.sum);
         use workspace::Metric;
         v.grid.metrics.push(Metric {
             key: "selected",
             value: region_size(lo, hi).to_string(),
         });
-        if pending {
+        if cold {
+            String::new()
+        } else if totals.next < size {
+            ui.ctx().request_repaint();
+            "正在统计选区…".into()
+        } else if totals.pending {
             "有公式未重算，暂不合计".into()
         } else {
             v.grid.metrics.extend([
@@ -1711,7 +1812,7 @@ pub fn show(ui: &mut Pane, b: &mut Book, v: &mut View, cmd: &mut Command) -> Str
                 Metric {
                     key: "sum",
                     value: if sum.is_finite() {
-                        decimal(sum)
+                        display_decimal(sum)
                     } else {
                         String::new()
                     },
@@ -1719,7 +1820,7 @@ pub fn show(ui: &mut Pane, b: &mut Book, v: &mut View, cmd: &mut Command) -> Str
                 Metric {
                     key: "avg",
                     value: if n > 0 && sum.is_finite() {
-                        decimal(sum / f64::from(n))
+                        display_decimal(sum / f64::from(n))
                     } else {
                         String::new()
                     },
@@ -1745,6 +1846,15 @@ pub fn show(ui: &mut Pane, b: &mut Book, v: &mut View, cmd: &mut Command) -> Str
     let name = sh.name.clone();
     v.grid.recalc.values = computed;
     if !v.changed {
+        if let Some(fill::CopyTask::Waiting(at)) = &v.grid.copy_task
+            && !pending_cells.contains(at)
+        {
+            pending_cells.insert(0, *at);
+        }
+        #[cfg(test)]
+        if !pending_cells.is_empty() {
+            v.grid.recalc_requests += 1;
+        }
         v.grid.recalc.schedule(ui.ctx(), b, v.index, pending_cells);
     }
     menu.apply(ui, b, v);

@@ -431,9 +431,9 @@ impl GridState {
         }
         self.filter = Default::default();
     }
-    pub(in crate::editor) fn mark_changed(&mut self) {
+    pub(in crate::editor) fn mark_changed(&mut self, edit: Option<Coord>) {
         self.measured = Default::default();
-        self.invalidate_formulas();
+        self.invalidate_after(edit);
         self.filter.job = None;
         self.filter.stale = self.projected();
         self.filter.groups.invalidate();
@@ -1064,7 +1064,7 @@ impl Filter {
                 "      {} − {} 差额   {}   ({} 笔)",
                 column(d.left),
                 column(d.right),
-                decimal(d.sum),
+                display_decimal(d.sum),
                 d.numbers
             ));
         }
@@ -1072,7 +1072,7 @@ impl Filter {
             info.push_str(&format!(
                 "      {} 列合计   {}   ({} 笔)",
                 column(col),
-                decimal(r.sum),
+                display_decimal(r.sum),
                 r.numbers
             ));
         }
