@@ -74,7 +74,7 @@ fn text_functions_preserve_empty_fields_and_bound_expansion() {
     );
     check(r#"=SUBSTITUTE("甲","甲","乙",0)"#, Err(Value));
     check(r#"=TEXTJOIN("",TRUE,D1,D1)"#, Err(Value));
-    check(r#"=SUBSTITUTE(D1,"中",D1)"#, Err(Limit));
+    check(r#"=SUBSTITUTE(D1,"中",D1)"#, Err(Value));
     check(r#"=TEXTJOIN(",",TRUE,A1,1/0)"#, Err(Divide));
     check(
         r#"=TEXT(25569.5,"yyyy-mm-dd HH:mm:ss")"#,

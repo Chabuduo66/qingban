@@ -127,7 +127,7 @@ impl Assistant {
         if count > 0 {
             line(&p, pt - vec2(0., 11.), pt + vec2(size.x - 22., -11.), LINE);
         }
-        let args: Vec<_> = f.arguments.split(',').collect();
+        let args: Vec<_> = f.arguments.split(',').map(str::trim).collect();
         let n = arg.unwrap_or(0);
         let current = if n >= args.len() - 1 && args.last() == Some(&"…") {
             if matches!(f.name, "SUMIFS" | "COUNTIFS") {

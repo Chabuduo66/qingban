@@ -1,4 +1,4 @@
-use super::formula::{Calc, CalcError, Scalar};
+use super::formula::{Calc, CalcError, Scalar, file_formula, input_formula};
 use super::*;
 use crate::Align;
 use std::{borrow::Cow, collections::BTreeSet};
@@ -19,6 +19,14 @@ mod xlsx_rows;
 pub use structure::Shift;
 pub mod query;
 use number_format::NumberFormat;
+pub(super) fn format_number(n: f64, places: usize, grouped: bool) -> Option<String> {
+    NumberFormat::Fixed {
+        places,
+        grouped,
+        percent: false,
+    }
+    .render(n, false)
+}
 mod lazy;
 mod member;
 mod paged;
@@ -143,7 +151,7 @@ pub struct Sheet {
     rebuild_cache: bool,
     edits: BTreeMap<Coord, String>,
     formats: BTreeMap<Coord, Format>,
-    date1904: bool,
+    pub(crate) date1904: bool,
     resized: BTreeMap<usize, f32>,
     pub hidden: bool,
     pub(crate) print_area: Option<(Coord, Coord)>,
@@ -199,6 +207,18 @@ impl Book {
     }
 }
 impl Sheet {
+    pub(crate) fn date1904(&self) -> bool {
+        self.date1904
+    }
+    pub(crate) fn values_changed(&self) -> bool {
+        self.rebuild_cache || !self.edits.is_empty()
+    }
+    pub fn row_hidden(&self, _row: usize) -> bool {
+        false
+    }
+    pub(crate) fn filtered_row(&self, _row: usize) -> bool {
+        false
+    }
     pub fn edit_count(&self) -> usize {
         self.edits.len() + self.formats.len() + self.resized.len() + usize::from(self.rebuild_cache)
     }
@@ -676,7 +696,7 @@ impl Sheet {
                 };
                 format!(
                     r#"<c r="{a}" s="{s}" t="{kind}"><f>{}</f>{v}</c>"#,
-                    esc(&raw[1..])
+                    esc(&file_formula(&raw[1..]))
                 )
             } else if numeric(&raw) {
                 format!(r#"<c r="{a}" s="{s}" t="n"><v>{raw}</v></c>"#)
@@ -780,7 +800,7 @@ fn cache_value(calc: &mut Calc<'_>, at: Coord) -> Option<(&'static str, String)>
         Ok(Scalar::Number(n)) => Some(("n", n.to_string())),
         Ok(Scalar::Bool(b)) => Some(("b", if b { "1" } else { "0" }.into())),
         Ok(Scalar::Text(s)) => Some(("str", esc(&s))),
-        Err(error @ (CalcError::Divide | CalcError::Value | CalcError::Empty)) => {
+        Err(error @ (CalcError::Divide | CalcError::Value | CalcError::Empty | CalcError::Num | CalcError::Ref)) => {
             Some(("e", error.label().into()))
         }
         _ => None,
@@ -805,7 +825,7 @@ fn read_cell(node: Node, shared: &Strings) -> Result<Cell> {
         ..Default::default()
     };
     if let Some(f) = child(node, "f") {
-        cell.input = format!("={}", f.text().unwrap_or(""));
+        cell.input = format!("={}", input_formula(f.text().unwrap_or("")));
         cell.cache = Some(value.into());
         cell.protected = attr(f, "t").is_some_and(|v| v != "normal");
     } else {

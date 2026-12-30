@@ -21,6 +21,19 @@ use std::{
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+/// Proleptic Gregorian (year, month, day), relative to 1970-01-01 UTC.
+pub(crate) fn calendar_date(days_since_epoch: i64) -> (i64, i64, i64) {
+    let z = days_since_epoch + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let ordinal = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * ordinal + 2) / 153;
+    let d = ordinal - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (era * 400 + yoe + i64::from(m <= 2), m, d)
+}
+
 type Changes = BTreeMap<String, Vec<u8>>;
 type Relations = HashMap<String, String>;
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
