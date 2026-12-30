@@ -134,11 +134,26 @@ impl CellText<'_> {
         }));
         let width = inner.width().max(1.);
         let size = f.size * (96. / 72.) * z;
-        let multiline = !self.numeric && (f.wrap || self.value.contains(['\n', '\r']));
+        let multiline = !self.numeric && f.wrap;
         // Bound shaping work for arbitrarily large imported text, leaving the
         // source, formula bar and clipboard untouched.
-        let preview = truncate(self.value, if multiline { 8192 } else { 512 });
-        let mut overflow = preview.len() != self.value.len();
+        let limit = if multiline { 8192 } else { 512 };
+        let end = self
+            .value
+            .char_indices()
+            .nth(limit)
+            .map_or(self.value.len(), |(i, _)| i);
+        let prefix = &self.value[..end];
+        let first = if multiline {
+            prefix
+        } else {
+            prefix.split(['\r', '\n']).next().unwrap_or_default()
+        };
+        let mut overflow = first.len() < self.value.len();
+        let mut preview = first.to_owned();
+        if overflow {
+            preview.push('…');
+        }
         let normalized = if preview.contains('\r') {
             preview.replace("\r\n", "\n").replace('\r', "\n")
         } else {
@@ -169,6 +184,17 @@ impl CellText<'_> {
             })
         };
         let mut text = layout(&normalized, size);
+        if !multiline && !self.numeric && text.size().x > width {
+            overflow = true;
+            let room = (width - layout("…", size).size().x).max(0.);
+            let mut count = text.cursor_from_pos(vec2(room, 0.)).index;
+            if text.rows[0].x_for(count) > room {
+                count = count.saturating_sub(1);
+            }
+            let mut short: String = normalized.chars().take(count).collect();
+            short.push('…');
+            text = layout(&short, size);
+        }
         if self.numeric && text.size().x > width {
             let fit = (size * (width - 1.) / text.size().x).max(size * 0.74);
             text = layout(&normalized, fit);

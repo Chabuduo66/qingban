@@ -1,7 +1,93 @@
 use super::*;
 impl Calc<'_> {
     pub(super) fn call(&mut self, i: usize, name: &str, args: &[Expr]) -> Eval {
+        let name = catalog::lookup(name).ok_or(Unsupported)?;
         match (name, args) {
+            ("TEXT", [value, format]) => {
+                let value = self.eval(i, value)?;
+                let format = self.eval(i, format)?.text().to_ascii_lowercase();
+                // Unlike display styles, TEXT must not silently substitute a different layout.
+                if !matches!(
+                    format.as_str(),
+                    "yyyy-mm-dd"
+                        | "yyyy-mm-dd hh:mm"
+                        | "yyyy-mm-dd hh:mm:ss"
+                        | "yyyy-mm-dd hh:mm:ss.000"
+                ) {
+                    return Err(Unsupported);
+                }
+                let n = match value.numeric() {
+                    Ok(n) => n,
+                    Err(_) if matches!(value, Scalar::Text(_)) => return Ok(value),
+                    Err(err) => return Err(err),
+                };
+                self.get(i)
+                    .format_timestamp(n, &format)
+                    .map(Scalar::Text)
+                    .ok_or(Value)
+            }
+            ("TEXTJOIN", [delimiter, ignore, items @ ..]) if !items.is_empty() => {
+                let separator = self.eval(i, delimiter)?.text();
+                let skip = self.eval(i, ignore)?.numeric()? != 0.;
+                let mut out = String::new();
+                let mut first = true;
+                let mut append = |value: Scalar| -> Result<(), CalcError> {
+                    let text = value.text();
+                    if skip && text.is_empty() {
+                        return Ok(());
+                    }
+                    if !first {
+                        push_text(&mut out, &separator)?;
+                    }
+                    first = false;
+                    push_text(&mut out, &text)
+                };
+                for item in items {
+                    if let Expr::Reference(r) = item {
+                        let area = self.area(i, r)?;
+                        for n in 0..area.len() {
+                            append(self.read(area.sheet, area.pos(n))?)?;
+                        }
+                    } else {
+                        append(self.eval(i, item)?)?;
+                    }
+                }
+                if out.encode_utf16().count() > 32767 {
+                    return Err(Value);
+                }
+                Ok(Scalar::Text(out))
+            }
+            ("SUBSTITUTE", [text, old, new, rest @ ..]) if rest.len() <= 1 => {
+                let text = self.eval(i, text)?.text();
+                let old = self.eval(i, old)?.text();
+                let new = self.eval(i, new)?.text();
+                let instance = if let Some(arg) = rest.first() {
+                    let n = self.eval(i, arg)?.numeric()?.trunc();
+                    if n < 1. {
+                        return Err(Value);
+                    }
+                    Some(n as usize)
+                } else {
+                    None
+                };
+                let mut out = String::new();
+                let mut start = 0;
+                if !old.is_empty() {
+                    for (n, (pos, _)) in text.match_indices(&old).enumerate() {
+                        if instance.is_some_and(|k| k != n + 1) {
+                            continue;
+                        }
+                        push_text(&mut out, &text[start..pos])?;
+                        push_text(&mut out, &new)?;
+                        start = pos + old.len();
+                        if instance.is_some() {
+                            break;
+                        }
+                    }
+                }
+                push_text(&mut out, &text[start..])?;
+                Ok(Scalar::Text(out))
+            }
             ("IF", [test, yes, no]) => {
                 let cond = self.eval(i, test)?.numeric()? != 0.;
                 self.eval(i, if cond { yes } else { no })
@@ -236,6 +322,14 @@ impl Calc<'_> {
             Err(Empty)
         }
     }
+}
+
+fn push_text(out: &mut String, text: &str) -> Result<(), CalcError> {
+    if out.len() + text.len() > 131072 {
+        return Err(Limit);
+    }
+    out.push_str(text);
+    Ok(())
 }
 
 #[derive(Default)]

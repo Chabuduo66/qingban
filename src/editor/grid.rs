@@ -8,6 +8,7 @@ mod filter;
 mod graphics;
 mod layout;
 mod prepare;
+mod preview;
 mod recalc;
 mod selection;
 mod smart_fill;
@@ -46,6 +47,7 @@ pub struct GridState {
     slot: usize,
     viewport: viewport::Viewport,
     measured: layout::Measured,
+    preview: preview::Preview,
     pending: Option<prepare::Pending>,
     structure: Option<prepare::Structure>,
     cleanup: Option<Box<clean::Dialog>>,
@@ -1123,6 +1125,9 @@ pub fn show(ui: &mut Pane, b: &mut Book, v: &mut View, cmd: &mut Command) -> Str
     }
     let moving = v.jump;
     let mut filter_open_visible = false;
+    let mut preview = std::mem::take(&mut v.grid.preview);
+    let over_preview = preview.begin(ui, v.index, v.grid.editor.is_none() && !moving);
+    let mut candidate = None;
     Scroller::both()
         .auto_shrink([false, false])
         .show_viewport(&mut u, |u, vp| {
@@ -1357,8 +1362,14 @@ pub fn show(ui: &mut Pane, b: &mut Book, v: &mut View, cmd: &mut Command) -> Str
                         }
                         if let Some(note) = warning {
                             resp.on_hover_text(format!("{}\n{note}", truncate(&s, 1500)));
-                        } else if overflow && resp.hovered() {
-                            resp.on_hover_text(truncate(&s, 1500));
+                        } else if overflow
+                            && (if over_preview {
+                                preview.at == at
+                            } else {
+                                resp.hovered()
+                            })
+                        {
+                            candidate = Some((at, clipped, s));
                         } else if areas.len() > 1
                             && resp.hovered()
                             && areas.iter().any(|a| a.contains((r, c)))
@@ -1634,6 +1645,8 @@ pub fn show(ui: &mut Pane, b: &mut Book, v: &mut View, cmd: &mut Command) -> Str
             }
             frame(&header, Rect::from_min_size(grid.min, heads), 0, PALE, LINE)
         });
+    preview.show(ui, candidate, over_preview);
+    v.grid.preview = preview;
     if v.grid.filter.header.open.is_some() && !filter_open_visible {
         v.grid.filter.close_header();
     }

@@ -34,6 +34,74 @@ fn preview(h: &mut Harness) -> Vec<String> {
 }
 
 #[test]
+fn clipped_formula_preview_scrolls_and_copies_without_changing_selection() {
+    let mut h = sheet();
+    let raw = format!(
+        "INSERT INTO table VALUES (1)\n{}最后一行",
+        "中文 'abc' 123456789\n".repeat(120)
+    );
+    let Body::Sheet(book) = &mut h.app.tabs[0].body else {
+        unreachable!()
+    };
+    let sh = &mut book.sheets[0];
+    sh.set((0, 0), format!("=\"{raw}\""));
+    sh.set((1, 0), "下一行".into());
+    h.app.tabs[0].view.grid.select((1, 0));
+    h.idle();
+    let row_y = h.painted("下一行", Rect::EVERYTHING).unwrap().y;
+    assert!(row_y < 210.);
+    assert!(h.rendered().shapes.iter().any(|s| matches!(&s.shape, Primitive::Text(t) if t.paragraph.text().starts_with("INSERT") && t.paragraph.text().ends_with('…'))));
+    h.frame(vec![Event::PointerMoved(pos2(85., 165.))]);
+    assert!(!has(&mut h, "复制全文"));
+    for _ in 0..35 {
+        h.frame(vec![]);
+    }
+    let copy = h
+        .painted("复制全文", Rect::EVERYTHING)
+        .expect("preview button");
+    let origin = |h: &mut Harness| {
+        h.rendered()
+            .shapes
+            .into_iter()
+            .find_map(|s| {
+                let Primitive::Text(t) = s.shape else {
+                    return None;
+                };
+                (t.paragraph.text() == raw).then(|| t.visual_bounding_rect().top())
+            })
+            .unwrap()
+    };
+    let before = origin(&mut h);
+    h.frame(vec![Event::PointerMoved(copy + vec2(-80., 70.))]);
+    h.frame(vec![Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        delta: vec2(0., -100.),
+        modifiers: Modifiers::NONE,
+    }]);
+    assert!(origin(&mut h) < before);
+    h.click(copy.x, copy.y);
+    assert_eq!(h.copied.as_deref(), Some(raw.as_str()));
+    assert_eq!(h.tab().view.grid.at, (1, 0));
+    h.frame(vec![Event::PointerMoved(pos2(850., 450.))]);
+    assert!(!has(&mut h, "复制全文"));
+    assert_eq!(h.painted("下一行", Rect::EVERYTHING).unwrap().y, row_y);
+}
+
+#[test]
+fn assistant_text_completion_and_nested_tips() {
+    let mut h = sheet();
+    h.text("=TE");
+    assert!(has(&mut h, "TEXT") && has(&mut h, "TEXTJOIN"));
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    h.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(h.sheet().input((0, 0)), "=TEXTJOIN()");
+    h.text("\",\",TRUE,TEXT(B2,");
+    assert!(has(&mut h, "格式代码"));
+    h.text("\"yyyy-mm-dd\"),SUBSTITUTE(B3,\"a\",");
+    assert!(has(&mut h, "替换内容"));
+}
+
+#[test]
 fn assistant_large_decimal_preview_and_copied_metrics() {
     let mut h = sheet();
     h.text("=SUM(7825142,89.7)");

@@ -6,37 +6,7 @@ pub(super) mod bar;
 mod panel;
 pub(super) mod visible;
 
-struct Function {
-    name: &'static str,
-    description: &'static str,
-    arguments: &'static str,
-    example: &'static str,
-}
-macro_rules! functions {
-    ($( $name:literal, $desc:literal, $args:literal, $example:literal; )*) => {
-        const FUNCTIONS: &[Function] = &[$(Function {name:$name,description:$desc,arguments:$args,example:$example}),*];
-    }
-}
-functions! {
-    "SUM", "求和", "数值1,[数值2],…", "SUM(A2:A100)";
-    "SUMIF", "单条件求和", "条件区域,条件,[求和区域]", "SUMIF(A2:A20,\"已完成\",B2:B20)";
-    "SUMIFS", "多条件求和", "求和区域,条件区域1,条件1,…", "SUMIFS(C2:C20,A2:A20,\"上海\",B2:B20,\">0\")";
-    "COUNT", "数值计数", "数值1,[数值2],…", "COUNT(A2:A10)";
-    "COUNTIF", "单条件计数", "条件区域,条件", "COUNTIF(A2:A20,\">0\")";
-    "COUNTIFS", "多条件计数", "条件区域1,条件1,…", "COUNTIFS(A2:A10,\">0\",B2:B10,\"是\")";
-    "AVERAGE", "平均值", "数值1,[数值2],…", "AVERAGE(B2:B20)";
-    "MIN", "最小值", "数值1,[数值2],…", "MIN(A1:A10)";
-    "MAX", "最大值", "数值1,[数值2],…", "MAX(A1:A10)";
-    "PRODUCT", "乘积", "数值1,[数值2],…", "PRODUCT(A1:A10)";
-    "IF", "条件判断", "条件,成立时返回,[不成立时返回]", "IF(A2>0,\"有\",\"无\")";
-    "IFERROR", "错误处理", "表达式,出错时返回", "IFERROR(A2/B2,0)";
-    "AND", "逻辑与 · 所有条件成立", "条件1,[条件2],…", "AND(A1>0,B1>0)";
-    "OR", "逻辑或 · 任一条件成立", "条件1,[条件2],…", "OR(A1>0,B1>0)";
-    "ROUND", "四舍五入", "数值,保留位数", "ROUND(A2,2)";
-    "ABS", "绝对值", "数值", "ABS(A2)";
-    "VLOOKUP", "纵向查找", "查找值,查找区域,返回列序号,[匹配方式]", "VLOOKUP(A2,$F$2:$H$100,3,0)";
-    "XLOOKUP", "查找并返回对应值", "查找值,查找数组,返回数组,[未找到],[匹配],[搜索]", "XLOOKUP(A2,F2:F100,H2:H100,\"未找到\")";
-}
+use qingban::office::formula::{FUNCTIONS, Function};
 fn word(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '.' | '$')
 }
@@ -81,6 +51,10 @@ fn context(s: &str, pos: usize) -> Context {
                         .rsplit(|c| !word(c))
                         .next()
                         .unwrap_or_default();
+                    let name = name
+                        .get(..6)
+                        .filter(|s| s.eq_ignore_ascii_case("_xlfn."))
+                        .map_or(name, |_| &name[6..]);
                     calls.push((
                         FUNCTIONS.iter().find(|f| f.name.eq_ignore_ascii_case(name)),
                         0,
@@ -110,8 +84,13 @@ fn context(s: &str, pos: usize) -> Context {
             result.token = start..end;
             result.functions = FUNCTIONS
                 .iter()
-                .filter(|f| f.name.starts_with(&term) || f.description.contains(&term))
+                .filter(|f| {
+                    f.name.starts_with(&term)
+                        || f.description.contains(&term)
+                        || (term.len() >= 2 && f.name.contains(&term))
+                })
                 .collect();
+            result.functions.sort_by_key(|f| !f.name.starts_with(&term));
         }
     }
     result

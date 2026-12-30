@@ -155,7 +155,11 @@ pub fn translate(src: &str, from: Coord, to: Coord) -> Option<String> {
 
 mod parse;
 pub(crate) use parse::references;
+mod catalog;
 mod functions;
+pub use catalog::{FUNCTIONS, Function};
+#[cfg(test)]
+mod text_tests;
 use super::sheet::Book;
 use parse::{Expr, Reference};
 use std::cmp::Ordering;

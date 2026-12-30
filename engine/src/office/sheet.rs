@@ -452,6 +452,9 @@ impl Sheet {
         fmt.num = self.style(from).num;
         self.set_style(to, fmt)
     }
+    pub(super) fn format_timestamp(&self, n: f64, code: &str) -> Option<String> {
+        NumberFormat::custom(code).render(n, self.date1904)
+    }
     pub fn format(&self, at: Coord, n: f64, fallback: &str) -> String {
         self.style(at)
             .num

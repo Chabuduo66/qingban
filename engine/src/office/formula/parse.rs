@@ -28,6 +28,7 @@ pub(crate) fn references(src: &str) -> Result<Vec<RefToken<'_>>, CalcError> {
     let mut p = Parser {
         src,
         tokens: 0,
+        path: 0,
         refs: Some(Vec::new()),
     };
     p.expr(0, 0)?;
@@ -39,6 +40,7 @@ pub(crate) fn references(src: &str) -> Result<Vec<RefToken<'_>>, CalcError> {
 struct Parser<'a> {
     src: &'a str,
     tokens: usize,
+    path: usize,
     refs: Option<Vec<RefToken<'a>>>,
 }
 pub(super) fn parse(src: &str) -> Result<Expr, CalcError> {
@@ -48,6 +50,7 @@ pub(super) fn parse(src: &str) -> Result<Expr, CalcError> {
     let mut p = Parser {
         src,
         tokens: 0,
+        path: 0,
         refs: None,
     };
     let x = p.expr(0, 0)?;
@@ -92,9 +95,17 @@ impl<'a> Parser<'a> {
         }
         Ok(value)
     }
-    fn expr(&mut self, min: u8, depth: usize) -> Result<Expr, CalcError> {
+    fn charge(&mut self) -> Result<(), CalcError> {
         self.tokens += 1;
-        if depth > 48 || self.tokens > 256 {
+        self.path += 1;
+        if self.tokens > 4096 || self.path > 256 {
+            return Err(Limit);
+        }
+        Ok(())
+    }
+    fn expr(&mut self, min: u8, depth: usize) -> Result<Expr, CalcError> {
+        self.charge()?;
+        if depth > 48 {
             return Err(Limit);
         }
         let mut a = self.atom(depth + 1)?;
@@ -122,10 +133,7 @@ impl<'a> Parser<'a> {
             };
             self.src = &s[n..];
             if first == '%' {
-                self.tokens += 1;
-                if self.tokens > 256 {
-                    return Err(Limit);
-                }
+                self.charge()?;
                 a = Expr::Unary('%', Box::new(a));
             } else {
                 let b = self.expr(prec + 1, depth + 1)?;
@@ -187,13 +195,21 @@ impl<'a> Parser<'a> {
                 let name = name.strip_prefix("_XLFN.").unwrap_or(&name);
                 let mut args = Vec::new();
                 if !self.take(')') {
+                    // Sibling arguments widen the tree, but only the longest
+                    // branch contributes to recursive evaluation and drop depth.
+                    let base = self.path;
+                    let mut longest = base;
                     loop {
+                        self.path = base;
                         if self.rest().starts_with([',', ';', ')']) {
+                            self.charge()?;
                             args.push(Expr::Constant(Scalar::Blank));
                         } else {
                             args.push(self.expr(0, depth)?);
                         }
+                        longest = longest.max(self.path);
                         if self.take(')') {
+                            self.path = longest;
                             break;
                         }
                         if !self.take(',') && !self.take(';') {
